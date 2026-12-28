@@ -1,0 +1,30 @@
+# Python & environment
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.ipynb_checkpoints/
+.venv/
+venv/
+.env
+Thumbs.db
+
+# Datasets & raw images (keep dataset scripts in datasets/*.py)
+datasets/market1501/
+*.jpg
+*.jpeg
+*.png
+
+# Videos & outputs
+*.mp4
+*.avi
+*.mov
+output_reid/
+
+# Model weights (host reid_model.pth via GitHub Releases; yolov8n.pt auto-downloads)
+*.pth
+*.pt
+
+# Local report & scratch scripts
+finalll.pdf
+main.py
