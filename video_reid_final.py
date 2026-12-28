@@ -1,31 +1,19 @@
-import os
-import cv2
+import argparse
 import csv
+import os
+from collections import defaultdict
+
+import cv2
 import torch
-import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import models, transforms
 from ultralytics import YOLO
 
-# =========================
-# CONFIG
-# =========================
-
-VIDEO_PATH = "input.mp4"
-MODEL_PATH = "reid_model.pth"
-OUTPUT_DIR = "output_reid"
-
-SIMILARITY_THRESHOLD = 0.7
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-# =========================
-# ReID MODEL
-# =========================
 
 class ReIDFeatureExtractor(nn.Module):
+    """ResNet-50 backbone with BatchNorm1d neck for L2-normalized Re-ID embeddings."""
+
     def __init__(self):
         super().__init__()
         self.backbone = models.resnet50(weights=None)
@@ -35,198 +23,187 @@ class ReIDFeatureExtractor(nn.Module):
     def forward(self, x):
         feat = self.backbone(x)
         feat = self.bn(feat)
-        feat = F.normalize(feat, p=2, dim=1)
-        return feat
+        return F.normalize(feat, p=2, dim=1)
 
-# =========================
-# LOAD MODELS
-# =========================
 
-print("[INFO] Loading YOLO...")
-detector = YOLO("yolov8n.pt")
+def parse_video_specs(video_args):
+    """Parse 'cam_id:path' or bare 'path' arguments into (camera_id, path) tuples."""
+    specs = []
+    for idx, item in enumerate(video_args, start=1):
+        if ":" in item and not (len(item) > 1 and item[1] == ":" and item.count(":") == 1):
+            cam_id, path = item.split(":", 1)
+        else:
+            cam_id, path = f"cam{idx}", item
+        specs.append((cam_id, path))
+    return specs
 
-print("[INFO] Loading ReID model...")
-reid_model = ReIDFeatureExtractor().to(DEVICE)
-state_dict = torch.load(MODEL_PATH, map_location=DEVICE)
-reid_model.load_state_dict(state_dict, strict=False)
-reid_model.eval()
 
-# =========================
-# IMAGE TRANSFORM
-# =========================
+def build_transform():
+    return transforms.Compose([
+        transforms.ToPILImage(),
+        transforms.Resize((256, 128)),
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
 
-transform = transforms.Compose([
-    transforms.ToPILImage(),
-    transforms.Resize((256,128)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485,0.456,0.406],
-                         [0.229,0.224,0.225])
-])
 
-# =========================
-# VIDEO SETUP
-# =========================
+def process_camera_stream(
+    cam_id,
+    video_path,
+    detector,
+    reid_model,
+    transform,
+    device,
+    output_dir,
+    csv_writer,
+    identity_features,
+    identity_ids,
+    person_cameras,
+    next_id,
+    similarity_threshold,
+):
+    """Run person detection + cross-camera Re-ID on a single camera video stream."""
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        print(f"[WARN] Could not open video for {cam_id}: {video_path}")
+        return next_id
 
-cap = cv2.VideoCapture(VIDEO_PATH)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-fps = int(cap.get(cv2.CAP_PROP_FPS))
-w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    video_out_path = os.path.join(output_dir, f"{cam_id}_output.mp4")
+    out = cv2.VideoWriter(video_out_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
 
-video_out_path = os.path.join(OUTPUT_DIR,"output_video.mp4")
-fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-out = cv2.VideoWriter(video_out_path,fourcc,fps,(w,h))
+    frame_number = 0
+    print(f"[INFO] Processing {cam_id}: {video_path}")
 
-# =========================
-# CSV LOG
-# =========================
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
-csv_path = os.path.join(OUTPUT_DIR,"person_log.csv")
-csv_file = open(csv_path,"w",newline="")
-csv_writer = csv.writer(csv_file)
+        frame_number += 1
+        results = detector(frame, verbose=False)[0]
 
-csv_writer.writerow([
-    "frame",
-    "person_id",
-    "x1","y1","x2","y2"
-])
+        for box in results.boxes:
+            if int(box.cls[0]) != 0:
+                continue
 
-# =========================
-# TRACKING MEMORY
-# =========================
+            x1, y1, x2, y2 = map(int, box.xyxy[0])
+            person_crop = frame[max(0, y1):max(0, y2), max(0, x1):max(0, x2)]
+            if person_crop.size == 0:
+                continue
 
-identity_features = []
-identity_ids = []
-next_id = 0
+            img = transform(person_crop).unsqueeze(0).to(device)
+            with torch.no_grad():
+                feat = reid_model(img)
 
-frame_number = 0
+            assigned_id = None
+            if identity_features:
+                gallery = torch.cat(identity_features, dim=0)
+                similarity = torch.mm(feat, gallery.T)
+                max_sim, idx = similarity.max(dim=1)
+                if max_sim.item() > similarity_threshold:
+                    assigned_id = identity_ids[idx.item()]
 
-print("[INFO] Processing video...")
+            if assigned_id is None:
+                assigned_id = next_id
+                identity_features.append(feat)
+                identity_ids.append(next_id)
+                os.makedirs(os.path.join(output_dir, f"person_{assigned_id}"), exist_ok=True)
+                next_id += 1
 
-# =========================
-# MAIN LOOP
-# =========================
+            person_cameras[assigned_id].add(cam_id)
 
-while True:
+            img_path = os.path.join(
+                output_dir,
+                f"person_{assigned_id}",
+                f"{cam_id}_frame_{frame_number}.jpg",
+            )
+            cv2.imwrite(img_path, person_crop)
+            csv_writer.writerow([cam_id, frame_number, assigned_id, x1, y1, x2, y2])
 
-    ret, frame = cap.read()
-    if not ret:
-        break
-
-    frame_number += 1
-
-    results = detector(frame)[0]
-
-    for box in results.boxes:
-
-        cls = int(box.cls[0])
-
-        if cls != 0:
-            continue
-
-        x1,y1,x2,y2 = map(int,box.xyxy[0])
-
-        person_crop = frame[y1:y2,x1:x2]
-
-        if person_crop.size == 0:
-            continue
-
-        img = transform(person_crop).unsqueeze(0).to(DEVICE)
-
-        with torch.no_grad():
-            feat = reid_model(img)
-
-        assigned_id = None
-
-        # =========================
-        # MATCH EXISTING PERSON
-        # =========================
-
-        if len(identity_features) > 0:
-
-            gallery = torch.cat(identity_features,dim=0)
-            similarity = torch.mm(feat,gallery.T)
-
-            max_sim,idx = similarity.max(dim=1)
-
-            if max_sim.item() > SIMILARITY_THRESHOLD:
-                assigned_id = identity_ids[idx.item()]
-
-        # =========================
-        # NEW PERSON
-        # =========================
-
-        if assigned_id is None:
-
-            assigned_id = next_id
-
-            identity_features.append(feat)
-            identity_ids.append(next_id)
-
-            os.makedirs(
-                os.path.join(OUTPUT_DIR,f"person_{assigned_id}"),
-                exist_ok=True
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            cv2.putText(
+                frame,
+                f"{cam_id} | ID {assigned_id}",
+                (x1, max(20, y1 - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 0),
+                2,
             )
 
-            next_id += 1
+        out.write(frame)
 
-        # =========================
-        # SAVE PERSON IMAGE
-        # =========================
+    cap.release()
+    out.release()
+    print(f"[INFO] Finished {cam_id} -> {video_out_path}")
+    return next_id
 
-        person_folder = os.path.join(
-            OUTPUT_DIR,
-            f"person_{assigned_id}"
-        )
 
-        img_path = os.path.join(
-            person_folder,
-            f"frame_{frame_number}.jpg"
-        )
+def main():
+    parser = argparse.ArgumentParser(description="Cross-Camera Person Re-Identification")
+    parser.add_argument(
+        "--videos",
+        nargs="+",
+        default=["cam1:input.mp4"],
+        help="Camera video specs as cam_id:path (e.g. cam1:v1.mp4 cam2:v2.mp4)",
+    )
+    parser.add_argument("--model", default="reid_model.pth", help="Path to trained Re-ID weights")
+    parser.add_argument("--yolo", default="yolov8n.pt", help="Path to YOLOv8 weights")
+    parser.add_argument("--output", default="output_reid", help="Output directory")
+    parser.add_argument("--threshold", type=float, default=0.7, help="Cosine similarity threshold")
+    args = parser.parse_args()
 
-        cv2.imwrite(img_path,person_crop)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    os.makedirs(args.output, exist_ok=True)
 
-        # =========================
-        # CSV ENTRY
-        # =========================
+    print("[INFO] Loading YOLO...")
+    detector = YOLO(args.yolo)
 
-        csv_writer.writerow([
-            frame_number,
-            assigned_id,
-            x1,y1,x2,y2
-        ])
+    print("[INFO] Loading ReID model...")
+    reid_model = ReIDFeatureExtractor().to(device)
+    state_dict = torch.load(args.model, map_location=device)
+    reid_model.load_state_dict(state_dict, strict=False)
+    reid_model.eval()
 
-        # =========================
-        # DRAW BOX
-        # =========================
+    transform = build_transform()
+    video_specs = parse_video_specs(args.videos)
 
-        cv2.rectangle(
-            frame,
-            (x1,y1),
-            (x2,y2),
-            (0,255,0),
-            2
-        )
+    csv_path = os.path.join(args.output, "person_log.csv")
+    identity_features = []
+    identity_ids = []
+    person_cameras = defaultdict(set)
+    next_id = 0
 
-        cv2.putText(
-            frame,
-            f"ID {assigned_id}",
-            (x1,y1-10),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (0,255,0),
-            2
-        )
+    with open(csv_path, "w", newline="") as csv_file:
+        csv_writer = csv.writer(csv_file)
+        csv_writer.writerow(["camera_id", "frame", "person_id", "x1", "y1", "x2", "y2"])
 
-    out.write(frame)
+        for cam_id, video_path in video_specs:
+            next_id = process_camera_stream(
+                cam_id=cam_id,
+                video_path=video_path,
+                detector=detector,
+                reid_model=reid_model,
+                transform=transform,
+                device=device,
+                output_dir=args.output,
+                csv_writer=csv_writer,
+                identity_features=identity_features,
+                identity_ids=identity_ids,
+                person_cameras=person_cameras,
+                next_id=next_id,
+                similarity_threshold=args.threshold,
+            )
 
-# =========================
-# CLEANUP
-# =========================
+    cross_cam = {pid: sorted(cams) for pid, cams in person_cameras.items() if len(cams) > 1}
+    print(f"[INFO] Total unique IDs: {next_id}")
+    print(f"[INFO] Cross-camera matched IDs: {cross_cam}")
+    print(f"[INFO] Output saved to: {args.output}")
 
-cap.release()
-out.release()
-csv_file.close()
 
-print("[INFO] Video processing complete")
-print("[INFO] Output saved to:",OUTPUT_DIR)
+if __name__ == "__main__":
+    main()
