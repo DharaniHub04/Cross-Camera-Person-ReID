@@ -29,24 +29,25 @@ flowchart LR
 
 ## Key Engineering Highlights
 
-- **Two-Stage Detection + Re-ID Pipeline (`video_reid_final.py`)**: Decouples person localization (`yolov8n.pt`) from identity embedding (`ResNet-50`) for modular accuracy and speed.
-- **Cosine Similarity Gallery Matching**: L2-normalizes `2048`-dimensional embeddings (`F.normalize`) and compares incoming detections against a dynamic identity gallery (`SIMILARITY_THRESHOLD = 0.7`).
+- **Two-Stage Detection + Re-ID Pipeline (`video_reid_final.py`)**: Decouples person localization (`yolov8n.pt`) from identity embedding (`ResNet-50`) across one or more camera streams (`--videos cam1:v1.mp4 cam2:v2.mp4`).
+- **Shared Cross-Camera Gallery**: L2-normalizes `2048`-dimensional embeddings (`F.normalize`) and matches incoming detections against a shared identity gallery (`--threshold 0.7`) so individuals keep consistent IDs across cameras.
 - **Structured Audit Outputs**: Automatically exports:
-  - Annotated tracking video (`output_reid/output_video.mp4`)
-  - Per-identity cropped image folders (`output_reid/person_<id>/frame_<n>.jpg`)
-  - Frame-level bounding box & ID log (`output_reid/person_log.csv`)
-- **Market-1501 Training & Metric Learning Modules**:
+  - Per-camera annotated tracking videos (`output_reid/<cam_id>_output.mp4`)
+  - Per-identity cropped image folders (`output_reid/person_<id>/<cam_id>_frame_<n>.jpg`)
+  - Frame-level bounding box & camera ID log (`output_reid/person_log.csv`)
+- **Market-1501 Training & Evaluation**:
   - `convert_market1501.py` converts raw Market-1501 splits into `ImageFolder` directories while filtering `-1` junk samples.
   - `train.py` trains the ResNet-50 classifier (`256×128`, `Adam lr=3e-4`, `40` epochs, `CrossEntropyLoss`).
-  - `models/reid_model.py`, `losses/triplet_loss.py`, and `datasets/` provide modular **BNNeck + 512-d projection**, **Triplet Margin Loss (`margin=0.3`)**, and **PK-style `RandomIdentitySampler`** components.
+  - `evaluate.py` computes standard Market-1501 **Rank-1**, **Rank-5**, and **mAP** metrics (excluding same-camera, same-ID gallery matches).
 
 ---
 
 ## Repository Structure
 
 ```text
-├── video_reid_final.py        # End-to-end YOLOv8 + ResNet-50 video Re-ID & logging
+├── video_reid_final.py        # Multi-camera YOLOv8 + ResNet-50 video Re-ID & logging
 ├── train.py                   # ResNet-50 Market-1501 training script
+├── evaluate.py                # Market-1501 Rank-1 / Rank-5 / mAP evaluation
 ├── convert_market1501.py      # Market-1501 dataset split organizer
 ├── models/
 │   └── reid_model.py          # ResNet-50 + GAP + BNNeck + 512-d projection model
@@ -80,9 +81,18 @@ pip install -r requirements.txt
    python train.py
    ```
 
-### 3. Run Video Re-Identification
-Place your input video at `input.mp4` and trained weights at `reid_model.pth` (note: `yolov8n.pt` downloads automatically via Ultralytics), then run:
+### 3. Evaluate on Market-1501
 ```bash
-python video_reid_final.py
+python evaluate.py
 ```
-Outputs are saved to `output_reid/` (`output_video.mp4`, `person_log.csv`, and `person_<id>/` crops).
+
+### 4. Run Cross-Camera Video Re-Identification
+Place your trained weights at `reid_model.pth` (`yolov8n.pt` downloads automatically via Ultralytics), and pass one or more camera streams:
+```bash
+# Single camera (defaults to cam1:input.mp4)
+python video_reid_final.py
+
+# Multi-camera cross-matching
+python video_reid_final.py --videos cam1:cam1.mp4 cam2:cam2.mp4 --threshold 0.7
+```
+Outputs are saved to `output_reid/` (`<cam_id>_output.mp4`, `person_log.csv` with `camera_id`, and `person_<id>/` crops), and cross-camera matched IDs are printed at the end.
