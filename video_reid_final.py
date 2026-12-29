@@ -61,6 +61,8 @@ def process_camera_stream(
     person_cameras,
     next_id,
     similarity_threshold,
+    conf_threshold,
+    ema_alpha=0.9,
 ):
     """Run person detection + cross-camera Re-ID on a single camera video stream."""
     cap = cv2.VideoCapture(video_path)
@@ -87,7 +89,7 @@ def process_camera_stream(
         results = detector(frame, verbose=False)[0]
 
         for box in results.boxes:
-            if int(box.cls[0]) != 0:
+            if int(box.cls[0]) != 0 or float(box.conf[0]) < conf_threshold:
                 continue
 
             x1, y1, x2, y2 = map(int, box.xyxy[0])
@@ -105,7 +107,11 @@ def process_camera_stream(
                 similarity = torch.mm(feat, gallery.T)
                 max_sim, idx = similarity.max(dim=1)
                 if max_sim.item() > similarity_threshold:
-                    assigned_id = identity_ids[idx.item()]
+                    match_idx = idx.item()
+                    assigned_id = identity_ids[match_idx]
+                    # EMA update so the gallery embedding adapts across poses/lighting
+                    updated = ema_alpha * identity_features[match_idx] + (1.0 - ema_alpha) * feat
+                    identity_features[match_idx] = F.normalize(updated, p=2, dim=1)
 
             if assigned_id is None:
                 assigned_id = next_id
@@ -155,6 +161,7 @@ def main():
     parser.add_argument("--yolo", default="yolov8n.pt", help="Path to YOLOv8 weights")
     parser.add_argument("--output", default="output_reid", help="Output directory")
     parser.add_argument("--threshold", type=float, default=0.7, help="Cosine similarity threshold")
+    parser.add_argument("--conf", type=float, default=0.5, help="YOLO person detection confidence threshold")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -197,6 +204,7 @@ def main():
                 person_cameras=person_cameras,
                 next_id=next_id,
                 similarity_threshold=args.threshold,
+                conf_threshold=args.conf,
             )
 
     cross_cam = {pid: sorted(cams) for pid, cams in person_cameras.items() if len(cams) > 1}

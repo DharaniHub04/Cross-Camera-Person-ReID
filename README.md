@@ -30,7 +30,7 @@ flowchart LR
 ## Key Engineering Highlights
 
 - **Two-Stage Detection + Re-ID Pipeline (`video_reid_final.py`)**: Decouples person localization (`yolov8n.pt`) from identity embedding (`ResNet-50`) across one or more camera streams (`--videos cam1:v1.mp4 cam2:v2.mp4`).
-- **Shared Cross-Camera Gallery**: L2-normalizes `2048`-dimensional embeddings (`F.normalize`) and matches incoming detections against a shared identity gallery (`--threshold 0.7`) so individuals keep consistent IDs across cameras.
+- **Shared Cross-Camera Gallery (EMA)**: L2-normalizes `2048`-dimensional embeddings (`F.normalize`), filters detections by confidence (`--conf 0.5`), and updates matched gallery vectors via exponential moving average (`0.9 / 0.1`) so individuals keep consistent IDs across cameras despite pose/lighting changes.
 - **Structured Audit Outputs**: Automatically exports:
   - Per-camera annotated tracking videos (`output_reid/<cam_id>_output.mp4`)
   - Per-identity cropped image folders (`output_reid/person_<id>/<cam_id>_frame_<n>.jpg`)
@@ -93,6 +93,6 @@ Place your trained weights at `reid_model.pth` (`yolov8n.pt` downloads automatic
 python video_reid_final.py
 
 # Multi-camera cross-matching
-python video_reid_final.py --videos cam1:cam1.mp4 cam2:cam2.mp4 --threshold 0.7
+python video_reid_final.py --videos cam1:cam1.mp4 cam2:cam2.mp4 --threshold 0.7 --conf 0.5
 ```
 Outputs are saved to `output_reid/` (`<cam_id>_output.mp4`, `person_log.csv` with `camera_id`, and `person_<id>/` crops), and cross-camera matched IDs are printed at the end.
